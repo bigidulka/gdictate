@@ -7,26 +7,23 @@ import secrets
 from collections import deque
 from dataclasses import asdict
 from pathlib import Path
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
-import aiohttp
-from aiohttp import web
-
-from .app import Dictation
 from .constants import CONTROL_PORT, VERSION
-from .file_jobs import FileJobManager, FileTranscriptionOptions
 from .models import AppEvent
+
+if TYPE_CHECKING:
+    from aiohttp import web
+    from .app import Dictation
 
 
 CONTROL_TOKEN_ENV = "GDICTATE_CONTROL_TOKEN"
-CONTROL_TOKEN_KEY = web.AppKey("control_token", str)
 IPC_VERSION = 2
 
 
 def _control_token_file() -> Path:
     config_home = Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))).expanduser()
     return config_home / "gdictate" / "control-token"
-IPC_VERSION = 2
 
 
 def control_token() -> str:
@@ -60,29 +57,53 @@ def _authorization_headers() -> dict[str, str]:
     return {"Authorization": f"Bearer {control_token()}"}
 
 
-@web.middleware
-async def _authorize_control(request: web.Request, handler):
-    candidate = request.headers.get("Authorization", "")
-    token = candidate[7:] if candidate.startswith("Bearer ") else ""
-    if request.path == "/events" and not token:
-        protocols = [part.strip() for part in request.headers.get("Sec-WebSocket-Protocol", "").split(",")]
-        if len(protocols) == 2 and protocols[0] == "gdictate":
-            token = protocols[1]
-    if not token or not secrets.compare_digest(token, request.app[CONTROL_TOKEN_KEY]):
-        return web.json_response({"ok": False, "error": "unauthorized"}, status=401)
-    return await handler(request)
+def _build_control_app(server: "ControlServer"):
+    from aiohttp import web
+
+    token_key = web.AppKey("control_token", str)
+
+    @web.middleware
+    async def authorize_control(request: web.Request, handler):
+        candidate = request.headers.get("Authorization", "")
+        token = candidate[7:] if candidate.startswith("Bearer ") else ""
+        if request.path == "/events" and not token:
+            protocols = [part.strip() for part in request.headers.get("Sec-WebSocket-Protocol", "").split(",")]
+            if len(protocols) == 2 and protocols[0] == "gdictate":
+                token = protocols[1]
+        if not token or not secrets.compare_digest(token, request.app[token_key]):
+            return web.json_response({"ok": False, "error": "unauthorized"}, status=401)
+        return await handler(request)
+
+    app = web.Application(middlewares=[authorize_control])
+    app[token_key] = control_token()
+    app.router.add_get("/status", server._status)
+    app.router.add_post("/start", server._start)
+    app.router.add_post("/stop", server._stop)
+    app.router.add_post("/toggle", server._toggle)
+    app.router.add_get("/file-jobs", server._file_jobs)
+    app.router.add_post("/file-jobs", server._file_job_start)
+    app.router.add_get(r"/file-jobs/{job_id}", server._file_job_status)
+    app.router.add_post(r"/file-jobs/{job_id}/cancel", server._file_job_cancel)
+    app.router.add_get("/meeting", server._meeting_status)
+    app.router.add_post(r"/meeting/{action}", server._meeting_action)
+    app.router.add_post("/shutdown", server._shutdown_handler)
+    app.router.add_get("/events", server._events_handler)
+    return app
 
 
 class ControlServer:
-    def __init__(self, dictation: Dictation, host: str = "127.0.0.1", port: int = CONTROL_PORT):
+    def __init__(self, dictation: "Dictation", host: str = "127.0.0.1", port: int = CONTROL_PORT):
+        from .file_jobs import FileJobManager
+
         self.dictation = dictation
         self.host = host
         self.port = port
-        self._runner: Optional[web.AppRunner] = None
+        self._runner = None
         self._shutdown = asyncio.Event()
         self._events: deque[dict] = deque(maxlen=100)
-        self._sockets: set[web.WebSocketResponse] = set()
+        self._sockets: set = set()
         self.file_jobs = FileJobManager(self._emit_raw)
+        self.meeting = None  # MeetingController, attached by the daemon
 
     def on_event(self, event: AppEvent) -> None:
         data = {"ipc_version": IPC_VERSION, "type": event.type, **event.payload}
@@ -90,7 +111,7 @@ class ControlServer:
 
     def _emit_raw(self, data: dict) -> None:
         event_type = data.get("type", "")
-        if event_type not in ("transcript.interim", "transcript.final"):
+        if event_type not in ("transcript.interim", "transcript.final", "meeting.live"):
             self._events.append(_history_safe(data))
         for ws in list(self._sockets):
             if ws.closed:
@@ -99,19 +120,9 @@ class ControlServer:
             asyncio.create_task(ws.send_json(data))
 
     async def start(self) -> None:
-        app = web.Application(middlewares=[_authorize_control])
-        app[CONTROL_TOKEN_KEY] = control_token()
-        app.router.add_get("/status", self._status)
-        app.router.add_post("/start", self._start)
-        app.router.add_post("/stop", self._stop)
-        app.router.add_post("/toggle", self._toggle)
-        app.router.add_get("/file-jobs", self._file_jobs)
-        app.router.add_post("/file-jobs", self._file_job_start)
-        app.router.add_get(r"/file-jobs/{job_id}", self._file_job_status)
-        app.router.add_post(r"/file-jobs/{job_id}/cancel", self._file_job_cancel)
-        app.router.add_post("/shutdown", self._shutdown_handler)
-        app.router.add_get("/events", self._events_handler)
+        from aiohttp import web
 
+        app = _build_control_app(self)
         self._runner = web.AppRunner(app, access_log=None)
         await self._runner.setup()
         site = web.TCPSite(self._runner, self.host, self.port)
@@ -142,11 +153,15 @@ class ControlServer:
         return data if isinstance(data, dict) else {}
 
     async def _status(self, _request: web.Request) -> web.Response:
+        from aiohttp import web
+
         return web.json_response(
             {"ok": True, "version": VERSION, "ipc_version": IPC_VERSION, **self.dictation.status()}
         )
 
     async def _start(self, request: web.Request) -> web.Response:
+        from aiohttp import web
+
         data = await self._json(request)
         source = data.get("source")
         if source not in (None, "mic", "speakers", "both"):
@@ -155,12 +170,16 @@ class ControlServer:
         return web.json_response({"ok": True, "ipc_version": IPC_VERSION, **self.dictation.status()})
 
     async def _stop(self, _request: web.Request) -> web.Response:
+        from aiohttp import web
+
         text = await self.dictation.stop_recording()
         return web.json_response(
             {"ok": True, "ipc_version": IPC_VERSION, "text_length": len(text), **self.dictation.status()}
         )
 
     async def _toggle(self, request: web.Request) -> web.Response:
+        from aiohttp import web
+
         data = await self._json(request)
         source = data.get("source")
         if source not in (None, "mic", "speakers", "both"):
@@ -169,9 +188,14 @@ class ControlServer:
         return web.json_response({"ok": True, "ipc_version": IPC_VERSION, **self.dictation.status()})
 
     async def _file_jobs(self, _request: web.Request) -> web.Response:
+        from aiohttp import web
+
         return web.json_response({"ok": True, "jobs": [asdict(job) for job in self.file_jobs.list()]})
 
     async def _file_job_start(self, request: web.Request) -> web.Response:
+        from aiohttp import web
+        from .file_jobs import FileTranscriptionOptions
+
         data = await self._json(request)
         path = str(data.get("path") or "").strip()
         if not path:
@@ -195,22 +219,64 @@ class ControlServer:
         return web.json_response({"ok": True, "job": asdict(job)})
 
     async def _file_job_status(self, request: web.Request) -> web.Response:
+        from aiohttp import web
+
         job = self.file_jobs.get(request.match_info["job_id"])
         if not job:
             return web.json_response({"ok": False, "error": "job not found"}, status=404)
         return web.json_response({"ok": True, "job": asdict(job)})
 
     async def _file_job_cancel(self, request: web.Request) -> web.Response:
+        from aiohttp import web
+
         job = self.file_jobs.cancel(request.match_info["job_id"])
         if not job:
             return web.json_response({"ok": False, "error": "job not found"}, status=404)
         return web.json_response({"ok": True, "job": asdict(job)})
 
+    async def _meeting_status(self, _request: web.Request) -> web.Response:
+        from aiohttp import web
+
+        if not self.meeting:
+            return web.json_response({"ok": False, "error": "meeting recorder disabled"}, status=404)
+        return web.json_response({"ok": True, "meeting": self.meeting.snapshot()})
+
+    async def _meeting_action(self, request: web.Request) -> web.Response:
+        from aiohttp import web
+
+        if not self.meeting:
+            return web.json_response({"ok": False, "error": "meeting recorder disabled"}, status=404)
+        action = request.match_info["action"]
+        handlers = {
+            "start": self.meeting.start,
+            "stop": self.meeting.stop,
+            "pause": self.meeting.pause,
+            "resume": self.meeting.resume,
+            "request": self.meeting.request,
+            "copy": self.meeting.copy_dialogue,
+        }
+        if action == "toggle":
+            handler = self.meeting.stop if self.meeting.active else self.meeting.start
+        else:
+            handler = handlers.get(action)
+        if not handler:
+            return web.json_response({"ok": False, "error": "unknown meeting action"}, status=400)
+        try:
+            await handler()
+        except Exception as exc:
+            return web.json_response({"ok": False, "error": str(exc), "meeting": self.meeting.snapshot()}, status=500)
+        return web.json_response({"ok": True, "meeting": self.meeting.snapshot()})
+
     async def _shutdown_handler(self, _request: web.Request) -> web.Response:
+        from aiohttp import web
+
         self._shutdown.set()
         return web.json_response({"ok": True})
 
     async def _events_handler(self, request: web.Request) -> web.WebSocketResponse:
+        import aiohttp
+        from aiohttp import web
+
         ws = web.WebSocketResponse(protocols=("gdictate",))
         await ws.prepare(request)
         self._sockets.add(ws)
@@ -233,20 +299,44 @@ def _history_safe(value):
     return value
 
 
+def _http_control_request(
+    method: str,
+    path: str,
+    payload: Optional[dict] = None,
+    port: int = CONTROL_PORT,
+    timeout_seconds: float = 3.0,
+) -> dict:
+    """Minimal stdlib HTTP client for CLI control commands (avoids aiohttp startup)."""
+    import http.client
+    import urllib.error
+
+    body_bytes: Optional[bytes] = None
+    headers = _authorization_headers()
+    if method == "POST":
+        body_bytes = json.dumps(payload or {}, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout_seconds)
+    try:
+        conn.request(method, path, body=body_bytes, headers=headers)
+        resp = conn.getresponse()
+        raw = resp.read()
+        data = json.loads(raw.decode("utf-8", errors="replace"))
+        if resp.status >= 400:
+            raise RuntimeError(data.get("error", f"HTTP {resp.status}"))
+        return data
+    except (OSError, http.client.HTTPException, json.JSONDecodeError, urllib.error.URLError) as exc:
+        raise ConnectionError(str(exc)) from exc
+    finally:
+        conn.close()
+
+
 async def post_control(
     path: str,
     payload: Optional[dict] = None,
     port: int = CONTROL_PORT,
     timeout_seconds: float = 3.0,
 ) -> dict:
-    url = f"http://127.0.0.1:{port}{path}"
-    timeout = aiohttp.ClientTimeout(total=timeout_seconds)
-    async with aiohttp.ClientSession(timeout=timeout, headers=_authorization_headers()) as session:
-        async with session.post(url, json=payload or {}) as response:
-            data = await response.json()
-            if response.status >= 400:
-                raise RuntimeError(data.get("error", f"HTTP {response.status}"))
-            return data
+    return _http_control_request("POST", path, payload=payload, port=port, timeout_seconds=timeout_seconds)
 
 
 async def get_status(port: int = CONTROL_PORT) -> dict:
@@ -254,13 +344,4 @@ async def get_status(port: int = CONTROL_PORT) -> dict:
 
 
 async def get_control(path: str, port: int = CONTROL_PORT) -> dict:
-    url = f"http://127.0.0.1:{port}/status"
-    if path != "/status":
-        url = f"http://127.0.0.1:{port}{path}"
-    timeout = aiohttp.ClientTimeout(total=2)
-    async with aiohttp.ClientSession(timeout=timeout, headers=_authorization_headers()) as session:
-        async with session.get(url) as response:
-            data = await response.json()
-            if response.status >= 400:
-                raise RuntimeError(data.get("error", f"HTTP {response.status}"))
-            return data
+    return _http_control_request("GET", path, port=port, timeout_seconds=2.0)

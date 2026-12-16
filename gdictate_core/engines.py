@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Callable, Protocol
 
+from .anthropic_engine import AnthropicDictationEngine
 from .chrome import SpeechProxy
 from .models import TranscriptResult
 from .openai_compatible import ChatGPTSpeechEngine, OpenAICompatibleSpeechEngine
@@ -58,6 +59,8 @@ def create_engine(
             profile_dir=chrome_profile_dir,
             channel=chrome_channel,
         )
+    if engine == "claude":
+        return AnthropicDictationEngine(language, debug=debug)
     common = {
         "language": language,
         "model": transcriber_model,

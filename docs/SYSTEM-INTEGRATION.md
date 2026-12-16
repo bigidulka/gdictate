@@ -1,11 +1,11 @@
 # GNOME Wayland system integration
 
-Validated machine profile:
+Example Linux setup
 
 - GNOME Shell 50.3 on Wayland
 - PipeWire 1.6.7 / WirePlumber
-- physical hotkeys: `/dev/input/event3` internal keyboard, `/dev/input/event4` Logitech G Pro
-- microphone: `alsa_input.pci-0000_00_1f.3-platform-skl_hda_dsp_generic.HiFi__Mic1__source`
+- keyboard hotkeys via evdev
+- default microphone source
 - STT bridge: `http://127.0.0.1:37182/v1/audio/transcriptions`
 
 ## Runtime ownership
@@ -37,12 +37,12 @@ Native pieces: PipeWire audio, Wayland Qt overlay, Wayland clipboard. Applicatio
 - Bridge and control server listen on loopback only and require separate per-user bearer tokens stored in mode-`0600` files.
 - Normal logs contain transcript lengths, not transcript text.
 - Status and retained event history do not expose transcript text.
-- Captured WAV files are deleted after each request and on normal shutdown.
-- Audio leaves the machine only for ChatGPT transcription; bridge is not local inference.
+- Temporary dictation WAV files are deleted after each request and on normal shutdown. Meeting mode stores recordings and transcripts separately.
+- The ChatGPT bridge forwards audio for remote transcription. See [meeting mode](../README.md#meeting-recorder) for separate live and final transcription settings.
 
 ## Validation
 
-From `/home/fsdf1234/Projects/gdictate`:
+From the repository root:
 
 ```bash
 PYTHONPATH=. python3 -m unittest tests.test_core_smoke tests.test_openai_compatible

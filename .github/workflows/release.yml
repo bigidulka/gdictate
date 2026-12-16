@@ -55,11 +55,11 @@ jobs:
           npm ci
           python3 -m venv .venv
           .venv/bin/python -m pip install --upgrade pip
-          .venv/bin/python -m pip install -r requirements.txt
+          .venv/bin/python -m pip install -r requirements.txt pytest
 
       - name: Test
         run: |
-          .venv/bin/python -m unittest discover -s tests
+          .venv/bin/python -m pytest -q tests -k "not test_engine_live_end_to_end"
           npm run build
           cargo check --manifest-path src-tauri/Cargo.toml
 
@@ -103,12 +103,12 @@ jobs:
           npm ci
           python -m venv .venv
           .\.venv\Scripts\python.exe -m pip install --upgrade pip
-          .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+          .\.venv\Scripts\python.exe -m pip install -r requirements.txt pytest
 
       - name: Test
         shell: pwsh
         run: |
-          .\.venv\Scripts\python.exe -m unittest discover -s tests
+          .\.venv\Scripts\python.exe -m pytest -q tests -k "not test_engine_live_end_to_end"
           npm run build
           cargo check --manifest-path src-tauri/Cargo.toml
 

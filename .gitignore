@@ -8,3 +8,9 @@ tmp/
 src-tauri/target/
 src-tauri/gen/schemas/
 src-tauri/resources/python/
+.venv/
+.pytest_cache/
+.env
+.env.*
+transcriber.env
+gdictate-meetings/

@@ -46,6 +46,10 @@ function connectWS() {
     if (msg.type === 'start') startRecognition(msg.lang || LANG);
     else if (msg.type === 'stop') stopRecognition();
     else if (msg.type === 'ping') ws.send(JSON.stringify({ type: 'pong' }));
+    else if (msg.type === 'meeting_start') meetingStart(msg);
+    else if (msg.type === 'meeting_pause') meetingPause(!!msg.paused);
+    else if (msg.type === 'meeting_reopen') meetingReopen(msg.ch);
+    else if (msg.type === 'meeting_stop') meetingStop();
   };
 
   ws.onclose = () => { log('Disconnected'); setTimeout(connectWS, 1000); };
@@ -152,6 +156,99 @@ function stopRecognition() {
   isListening = false;
   if (recognition) { try { recognition.stop(); } catch(e) {} recognition = null; }
   log('Stopped');
+}
+
+// ---- Meeting mode: one recognition per channel, each on its own track ----
+const meeting = { active: false, paused: false, lang: LANG, labels: {}, tracks: {}, recs: {}, backoff: {} };
+const NO_DSP = { echoCancellation: false, noiseSuppression: false, autoGainControl: false };
+
+function wsSend(obj) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj)); }
+
+async function openTrack(ch) {
+  const label = meeting.labels[ch] || '';
+  const devices = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'audioinput');
+  const match = label ? devices.find((d) => d.label === label) || devices.find((d) => d.label.includes(label)) : null;
+  if (ch === 'them' && !match) throw new Error('speaker source not visible to Chrome: ' + label);
+  const audio = match ? { ...NO_DSP, deviceId: { exact: match.deviceId } } : { ...NO_DSP };
+  const stream = await navigator.mediaDevices.getUserMedia({ audio });
+  const track = stream.getAudioTracks()[0];
+  track.onended = () => { if (meeting.active) setTimeout(() => meetingReopen(ch), 500); };
+  meeting.tracks[ch] = track;
+  return track;
+}
+
+function startChannel(ch) {
+  if (!meeting.active || meeting.paused || meeting.recs[ch]) return;
+  const track = meeting.tracks[ch];
+  if (!track || track.readyState !== 'live') { meetingReopen(ch); return; }
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  const rec = new SR();
+  rec.lang = meeting.lang; rec.continuous = true; rec.interimResults = true; rec.maxAlternatives = 1;
+  rec.onstart = () => { meeting.backoff[ch] = 250; };
+  rec.onresult = (event) => {
+    for (let i = event.resultIndex; i < event.results.length; i++) {
+      const r = event.results[i];
+      wsSend({ type: 'meeting_result', ch, text: r[0].transcript.trim(), final: r.isFinal });
+    }
+  };
+  rec.onerror = (event) => {
+    if (event.error !== 'no-speech' && event.error !== 'aborted') wsSend({ type: 'meeting_error', ch, error: event.error });
+    if (event.error === 'network') meeting.backoff[ch] = Math.min(10000, (meeting.backoff[ch] || 250) * 2);
+  };
+  rec.onend = () => {
+    if (meeting.recs[ch] !== rec) return;
+    delete meeting.recs[ch];
+    if (meeting.active && !meeting.paused) setTimeout(() => startChannel(ch), meeting.backoff[ch] || 250);
+  };
+  meeting.recs[ch] = rec;
+  try { rec.start(track); } catch (e) { delete meeting.recs[ch]; wsSend({ type: 'meeting_error', ch, error: String(e) }); }
+}
+
+function stopChannel(ch) {
+  const rec = meeting.recs[ch];
+  delete meeting.recs[ch];
+  if (rec) { try { rec.abort(); } catch (e) {} }
+}
+
+async function meetingStart(msg) {
+  meetingStop();
+  meeting.active = true; meeting.paused = false; meeting.lang = msg.lang || LANG;
+  meeting.labels = { me: msg.mic || '', them: msg.speaker || '' };
+  try {
+    const warm = await navigator.mediaDevices.getUserMedia({ audio: true });
+    warm.getTracks().forEach((t) => t.stop());
+    await openTrack('me');
+    await openTrack('them');
+    startChannel('me'); startChannel('them');
+    wsSend({ type: 'meeting_started', ok: true });
+    log('● Meeting live (' + meeting.lang + ')');
+  } catch (e) {
+    meetingStop();
+    wsSend({ type: 'meeting_started', ok: false, error: String(e && e.message || e) });
+  }
+}
+
+function meetingPause(paused) {
+  meeting.paused = paused;
+  if (paused) { stopChannel('me'); stopChannel('them'); }
+  else { startChannel('me'); startChannel('them'); }
+}
+
+async function meetingReopen(ch) {
+  if (!meeting.active) return;
+  stopChannel(ch);
+  const old = meeting.tracks[ch];
+  if (old) { try { old.stop(); } catch (e) {} }
+  delete meeting.tracks[ch];
+  try { await openTrack(ch); startChannel(ch); }
+  catch (e) { wsSend({ type: 'meeting_error', ch, error: String(e && e.message || e) }); setTimeout(() => meetingReopen(ch), 3000); }
+}
+
+function meetingStop() {
+  meeting.active = false;
+  stopChannel('me'); stopChannel('them');
+  for (const t of Object.values(meeting.tracks)) { try { t.stop(); } catch (e) {} }
+  meeting.tracks = {};
 }
 
 connectWS();

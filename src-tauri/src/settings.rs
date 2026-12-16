@@ -119,6 +119,54 @@ impl Default for OverlaySettings {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+pub struct TranscriberSettings {
+    pub endpoint: String,
+    pub model: String,
+    pub timeout_seconds: u32,
+    pub api_key_env: String,
+}
+
+impl Default for TranscriberSettings {
+    fn default() -> Self {
+        Self {
+            endpoint: "http://127.0.0.1:37182/v1/audio/transcriptions".into(),
+            model: "gpt-4o-transcribe".into(),
+            timeout_seconds: 120,
+            api_key_env: "GDICTATE_TRANSCRIBER_API_KEY".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MeetingSettings {
+    pub enabled: bool,
+    pub output_dir: String,
+    pub confirm_start: bool,
+    pub live: bool,
+    pub post_transcribe: bool,
+    pub keep_wav: bool,
+    pub bubble: bool,
+    pub concurrency: u32,
+}
+
+impl Default for MeetingSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            output_dir: String::new(),
+            confirm_start: true,
+            live: true,
+            post_transcribe: true,
+            keep_wav: false,
+            bubble: true,
+            concurrency: 2,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppSettings {
     pub language: String,
     pub engine: EngineSettings,
@@ -127,6 +175,11 @@ pub struct AppSettings {
     pub paste: PasteSettings,
     pub chrome: ChromeSettings,
     pub overlay: OverlaySettings,
+    pub transcriber: TranscriberSettings,
+    pub meeting: MeetingSettings,
+    /// Groups this build does not know yet survive a GUI save untouched.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Default for AppSettings {
@@ -139,6 +192,9 @@ impl Default for AppSettings {
             paste: PasteSettings::default(),
             chrome: ChromeSettings::default(),
             overlay: OverlaySettings::default(),
+            transcriber: TranscriberSettings::default(),
+            meeting: MeetingSettings::default(),
+            extra: serde_json::Map::new(),
         }
     }
 }

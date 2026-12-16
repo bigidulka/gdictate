@@ -1,23 +1,74 @@
 # gdictate
 
-Desktop dictation, live transcription, and speaker capture for Linux and Windows.
+Dictate into the active window on Linux and Windows. On Linux, record both sides of a call, follow live captions and save a timestamped conversation as Markdown and JSON.
 
-gdictate turns speech into text where you already work. Hold a hotkey, speak, and the app sends recognized text to the focused window. It uses a local desktop shell, a Python daemon, and a browser Web Speech bridge, so there is no Google Cloud setup and no paid API key.
+[Meeting recorder](#meeting-recorder) · [Run from source](#quick-start-from-source) · [Download packages](https://github.com/bigidulka/gdictate/releases/latest) · [Project page](https://bigidulka.github.io/gdictate/)
 
-[Download latest](https://github.com/bigidulka/gdictate/releases/latest) · [Project page](https://bigidulka.github.io/gdictate/) · [Build workflow](.github/workflows/release.yml)
+| Task | How to start | Result |
+|---|---|---|
+| Dictate a message | Hold <kbd>F8</kbd> on Linux | Text appears in the focused app |
+| Transcribe playback | Hold <kbd>F9</kbd> on Linux | Captions from the selected audio output |
+| Record a call | Press <kbd>F8</kbd> + <kbd>F9</kbd> together on Linux | Two audio tracks and a searchable transcript |
+| Transcribe a file | Open Files or use `--transcribe-file` | Local transcription with optional speaker diarization and subtitle export |
 
-## What It Does
+**Meeting mode is in the Linux source build.** The latest tagged packages may predate it. Windows supports dictation and capture from a configured loopback input.
 
-- **Two hold-to-talk channels:** one bind for your microphone, one bind for speaker output.
-- **Live popup:** compact lower-center transcript overlay with timer and voice level strip.
-- **Click-through overlay:** the popup can stay above apps without stealing clicks or focus.
-- **Sequential paste:** confirmed chunks can be pasted while you dictate, with final fallback on release.
-- **Compact GUI:** one main app screen with a focused settings tab.
-- **Shared core:** GUI, tray, daemon, and CLI use same settings and runtime modules.
-- **Two live STT engines:** Chrome Web Speech gives interim text; ChatGPT bridge or any OpenAI-compatible `/v1/audio/transcriptions` endpoint gives normalized final text.
-- **Speaker capture:** Linux auto-detects the active speaker monitor; Windows supports loopback recording endpoints.
-- **File transcription:** optional local audio/video transcription with subtitle and JSON exports.
-- **Release packages:** AppImage, deb, rpm, Arch pacman package, Windows setup exe, and Windows MSI.
+## Meeting Recorder
+
+gdictate records the microphone and the system output separately. You can use it with Teams, Meet, Zoom or any other app that plays audio through the selected output. The remote participants share one channel. The recorder identifies the two audio sources, so it cannot tell individual remote speakers apart.
+
+**Example output** from a fictional conversation, using the current Russian channel labels:
+
+> **[00:00:02] Я:** Can we move the delivery to Friday?
+>
+> **[00:00:06] Собеседник:** Friday works. I'll update the order.
+>
+> **[00:00:10] Я:** Thanks. Please send me the new time slot.
+
+### Record a meeting
+
+1. Follow the [Linux source setup](#quick-start-from-source). Use headphones and check that PipeWire, `pw-record`, `pactl` and FFmpeg are available. Install PyQt6 in the daemon's Python environment for the floating controls.
+2. Get everyone’s permission to record. Review **Meeting** and **Transcriber** in Settings. System output includes other apps and notification sounds.
+3. Press both hotkeys together. With the default bubble and confirmation enabled, confirm by pressing the chord again or clicking **Начать**. The two meters show microphone and playback activity.
+4. Expand the bubble to see captions, copy the dialogue, pause or stop. Once processing finishes, open the timestamped folder under your system’s Documents directory in `gdictate-meetings/`.
+
+### What happens to the audio
+
+- **During the call** PipeWire writes two mono 16 kHz WAV tracks. Optional live captions use Chrome Web Speech, which may send audio to a remote service.
+- **After the call** an energy-based voice activity detector splits each channel into turns. When full transcription is enabled, the configured OpenAI-compatible endpoint receives audio for those turns. The default loopback URL requires a running bridge. The ChatGPT bridge forwards audio to a remote service.
+- **Output** gdictate filters microphone echo, merges turns by timestamp and writes `transcript.md` and `transcript.json`. If a request fails, available live captions fill the gap. Markdown flags these passages with *лайв*. Without a successful response or live text, a turn can be missing.
+- **Retention** FFmpeg compresses the tracks to `me.opus` and `them.opus`. Enable `meeting.keep_wav` to keep the originals. The folder also contains metadata and, when available, `live.jsonl`. Change the location with `meeting.output_dir`. Keep the whole folder private.
+
+For local capture only, disable both live captions and post-call transcription before recording. For local speech recognition, keep live captions off and use an endpoint you control that processes audio locally.
+
+### Meeting commands
+
+With the daemon running, use these commands from a second terminal. `request` uses the bubble when available. With `--no-ui` or the bubble disabled it can start recording immediately.
+
+```bash
+.venv/bin/python gdictate.py --meeting request
+.venv/bin/python gdictate.py --meeting status
+.venv/bin/python gdictate.py --meeting pause
+.venv/bin/python gdictate.py --meeting resume
+.venv/bin/python gdictate.py --meeting copy
+.venv/bin/python gdictate.py --meeting stop
+```
+
+To rebuild a saved transcript, pass a meeting folder to `--meeting-reprocess`. This uses the current transcriber endpoint and overwrites the transcript files. Copy the folder first if you need to keep the earlier version.
+
+## Dictation and file transcription
+
+Hold a key to dictate, watch the live popup, then release to finish. Choose sequential paste, clipboard-only output or direct typing in Settings. The desktop app, tray and CLI share one Python daemon.
+
+| Engine | Input and processing |
+|---|---|
+| Chrome Web Speech | Browser recognition with interim results. No paid API key required for the default setup. |
+| OpenAI-compatible | Send captured audio to a configured transcription endpoint. |
+| ChatGPT bridge | Use a paired local bridge for remote transcription. See [Windows setup](docs/WINDOWS-CHATGPT-BRIDGE.md). |
+| Claude | Optional unofficial streaming integration. Requires an existing Claude sign-in. |
+| Local file processing | Install the batch dependencies to transcribe files with faster-whisper and optionally run diarization. |
+
+The ChatGPT and Claude integrations use unofficial endpoints. They can change without notice and their use may be restricted by provider terms. Keep the bridge on loopback and never publish credentials.
 
 ## Download
 
@@ -38,29 +89,6 @@ sudo pacman -U ./gdictate-*-x86_64.pkg.tar.zst
 ```
 
 After install, run `gdictate-app` from the app launcher or terminal.
-
-## How It Works
-
-```text
-Tauri app / tray / native controls
-        |
-        v
-Python daemon and shared core
-        |
-        +--> hotkeys
-        +--> audio routing
-        +--> paste backend
-        +--> live popup events
-        +--> file transcription jobs
-        |
-        v
-Hidden Chrome / Chromium / Edge Web Speech page ──> streaming results
-or OpenAI-compatible STT endpoint ──> final result
-```
-
-Chrome engine runs local HTTPS/WebSocket service and hidden `speech-proxy.html` for interim/final events. `chatgpt` captures current PipeWire/Pulse default source on release, posts WAV to local ChatGPT bridge, then emits same normalized final event. `openai` uses any compatible endpoint. All engines share hotkeys, audio routing, popup, daemon IPC, and paste path.
-
-> ChatGPT Web transcription endpoint is unofficial and may change. Keep its bridge loopback-only. Never expose session credentials or bridge port.
 
 ## Supported Systems
 
@@ -88,19 +116,19 @@ Windows notes:
 
 ## Quick Start From Source
 
-Linux:
+Linux (Python 3.12, Node.js 22 for the frontend, Rust for Tauri):
 
 ```bash
 git clone https://github.com/bigidulka/gdictate.git
 cd gdictate
 ./install.sh
-.venv/bin/python gdictate.py --daemon --no-ui
+.venv/bin/python -m pip install PyQt6  # floating meeting controls
+.venv/bin/python gdictate.py --daemon
 ```
 
-Desktop app in development:
+To run the desktop app instead, start Tauri from the same directory:
 
 ```bash
-npm run bootstrap:linux
 npm run tauri:dev
 ```
 
@@ -131,7 +159,8 @@ Default controls:
 |---|---|
 | Hold microphone channel | `F8` |
 | Hold speaker channel | `F9` |
-| Stop recording | release the held key |
+| Finish dictation | Release the held key |
+| Request meeting recording (Linux) | `F8` + `F9` |
 | Open app settings | tray menu or main window |
 | Disable popup | Settings -> Live -> Live popup |
 
@@ -174,6 +203,7 @@ Main settings groups:
 - **Binds:** hold or toggle mode, mic bind, speakers bind, Linux hotkey backend.
 - **Paste:** paste backend, terminal paste combo, live paste, clipboard-only mode.
 - **Live:** popup enabled, click-through, interim text, position.
+- **Meeting:** confirmation, live captions, final transcription, recording folder and WAV retention.
 - **Files:** local transcription model, output formats, diarization options.
 
 Live popup settings apply immediately. Daemon-bound settings are saved and applied through daemon restart when the runtime is idle.
@@ -201,6 +231,8 @@ Live popup settings apply immediately. Daemon-bound settings are saved and appli
 .venv/bin/python gdictate.py --engine chatgpt --test --no-ui
 # Any compatible endpoint; optional bearer token is read from named environment variable.
 GDICTATE_TRANSCRIBER_API_KEY=... .venv/bin/python gdictate.py --engine openai --transcriber-endpoint http://127.0.0.1:9000/v1/audio/transcriptions --test --no-ui
+# Claude dictation engine: needs a one-time claude.ai sign-in via the Claude Code CLI (`claude`), then:
+.venv/bin/python gdictate.py --engine claude --lang ru-RU --test --no-ui
 .venv/bin/python gdictate.py --save-settings
 .venv/bin/python gdictate.py --reset-settings
 ```
@@ -233,6 +265,8 @@ File transcription:
 | `gdictate_core/app.py` | Dictation state machine and transcript routing. |
 | `gdictate_core/chrome.py` | Browser Web Speech bridge, local HTTPS server, WebSocket messages. |
 | `gdictate_core/openai_compatible.py` | Capture-to-OpenAI-compatible STT engine; ChatGPT loopback bridge specialization. |
+| `gdictate_core/anthropic_engine.py` | Live interim dictation engine on Anthropic's voice_stream endpoint (claude.ai sign-in). |
+| `gdictate_core/anthropic_stt/` | Optional speech streaming client and transport adapters. |
 | `gdictate_core/audio.py` | Linux PipeWire/Pulse routing and Windows speaker-input guidance. |
 | `gdictate_core/paste.py` | Clipboard, direct typing, live paste, and platform paste backends. |
 | `gdictate_core/hotkeys.py` | Linux evdev hold/toggle listeners. |
@@ -240,13 +274,15 @@ File transcription:
 | `gdictate_core/settings.py` | Shared dataclass settings and schema. |
 | `gdictate_core/platforms.py` | Capability reports, diagnostics, safe system actions. |
 | `gdictate_core/file_jobs.py` | Batch ASR/diarization jobs and exports. |
+| `gdictate_core/meeting.py` | Meeting recorder: two-channel capture, live captions, turn-based final transcript. |
+| `gdictate_core/bubble.py` | Floating always-on-top meeting bubble (PyQt6 child process). |
 | `src/` | React UI. |
 | `src-tauri/` | Desktop shell, tray, native windows, popup window, daemon supervisor. |
 | `speech-proxy.html` | Browser Web Speech page. |
 
 ## IPC API
 
-The daemon listens on `127.0.0.1:9877`. Every HTTP and WebSocket request requires the per-user bearer token at `~/.config/gdictate/control-token` (mode `0600`). The bundled CLI and Tauri UI attach it automatically; do not expose it in logs or command history. Privacy-safe IPC schema is version `2` (`ipc_version: 2`): transcript bodies stream only in live `transcript.*` events and are never returned by status/stop or retained in event history.
+The daemon listens on `127.0.0.1:9877`. Every HTTP and WebSocket request requires the per-user bearer token at `~/.config/gdictate/control-token` (mode `0600`). The bundled CLI and Tauri UI attach it automatically; do not expose it in logs or command history. Privacy-safe IPC schema is version `2` (`ipc_version: 2`): live text is delivered through `transcript.*` and `meeting.live` events. Status and event history omit transcript bodies. Meeting files remain on disk.
 
 | Endpoint | Role |
 |---|---|
@@ -254,6 +290,8 @@ The daemon listens on `127.0.0.1:9877`. Every HTTP and WebSocket request require
 | `POST /start` | Start `mic`, `speakers`, or `both`. |
 | `POST /stop` | Stop recording and finalize text. |
 | `POST /toggle` | Toggle recording. |
+| `GET /meeting` | Meeting recorder state. |
+| `POST /meeting/{start,stop,pause,resume,toggle,request,copy}` | Control the meeting recorder (`request` asks for confirmation in the bubble). |
 | `GET /events` | WebSocket stream of engine, recording, transcript, audio level, and file-job events. |
 | `GET /file-jobs` | List file transcription jobs. |
 | `POST /file-jobs` | Start a file transcription job. |
@@ -264,10 +302,12 @@ The daemon listens on `127.0.0.1:9877`. Every HTTP and WebSocket request require
 ## Build And Test
 
 ```bash
-npm run test:python
-npm run perf
+# Run from the repository root with the Python environment activated.
+python -m pip install pytest
+python -m pytest -q tests -k "not test_engine_live_end_to_end"
+npm ci
 npm run build
-cargo check --manifest-path src-tauri/Cargo.toml
+cargo check --locked --manifest-path src-tauri/Cargo.toml
 ```
 
 Linux packages:
@@ -284,7 +324,7 @@ npm run tauri:build:windows
 
 ## Release
 
-The release workflow builds package assets for tags matching `v*` and uploads them to the matching GitHub Release.
+The [workflow](.github/workflows/release.yml) tests and builds Linux and Windows packages on pushes to `main` and pull requests. Only `v*` tags publish downloads to GitHub Releases.
 
 Release checklist:
 

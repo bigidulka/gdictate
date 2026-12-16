@@ -156,6 +156,7 @@ class IpcAuthTests(unittest.IsolatedAsyncioTestCase):
                 os.environ["GDICTATE_CONTROL_TOKEN"] = previous
 
 
+@unittest.skipIf(os.name == "nt", "systemd user-unit migration is Linux-only")
 class LegacyHotkeyMigrationTests(unittest.TestCase):
     def test_legacy_hotkey_unit_is_disabled_removed_and_reloaded(self) -> None:
         import gdictate_core.cli as cli_module
@@ -245,7 +246,7 @@ class SettingsTests(unittest.TestCase):
     def test_chrome_settings_contract(self) -> None:
         fields = {field.path: field for group in settings_schema() for field in group.fields}
 
-        self.assertEqual(fields["engine.name"].options, ["chrome", "chatgpt", "openai"])
+        self.assertEqual(fields["engine.name"].options, ["chrome", "claude", "chatgpt", "openai"])
         self.assertEqual(AppSettings().bind.mic_hold, "F8")
         self.assertEqual(AppSettings().bind.speakers_hold, "F9")
         rust_settings = (Path(__file__).resolve().parents[1] / "src-tauri" / "src" / "settings.rs").read_text(encoding="utf-8")
@@ -277,6 +278,7 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(route.router, expected_router)
         self.assertIsNone(route.active_source)
 
+    @unittest.skipIf(os.name == "nt", "Pulse/PipeWire routing is Linux-only")
     def test_native_capture_does_not_require_default_source_switch(self) -> None:
         import gdictate_core.audio as audio_module
 
@@ -295,6 +297,7 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(route.active_source, "other-mic")
         self.assertIsNone(route.previous_default_source)
 
+    @unittest.skipIf(os.name == "nt", "Pulse/PipeWire routing is Linux-only")
     def test_native_both_without_microphone_does_not_change_default(self) -> None:
         import gdictate_core.audio as audio_module
 
@@ -429,6 +432,7 @@ class PasteTests(unittest.TestCase):
         )
 
 
+@unittest.skipIf(os.name == "nt", "ydotool paste backend is Linux-only")
 class PasteBackendTests(unittest.IsolatedAsyncioTestCase):
     async def test_type_mode_types_ascii_directly(self) -> None:
         calls: list[tuple[str, str]] = []

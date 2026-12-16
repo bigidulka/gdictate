@@ -163,7 +163,7 @@ class Dictation:
                 await self._recording_failed(f"audio routing failed: {exc}")
                 return
             level_source = self._audio_route.active_source or get_default_source()
-            if self.engine_name in ("chatgpt", "openai") and not level_source:
+            if self.engine_name in ("claude", "chatgpt", "openai") and not level_source and sys.platform != "win32":
                 await self._recording_failed(f"no capture source available for {source}")
                 return
             if self.engine and hasattr(self.engine, "capture_source"):
@@ -281,6 +281,30 @@ class Dictation:
                 self._clear_transcript_buffers()
             return text
 
+    async def cancel_recording(self) -> None:
+        """Abort the current dictation without transcribing or pasting."""
+        async with self._operation_lock:
+            if self.state != State.RECORDING:
+                return
+            self.state = State.FINALIZING
+            self._stop_level_events()
+            try:
+                if self.engine:
+                    cancel = getattr(self.engine, "cancel_recognition", None)
+                    await (cancel() if cancel else self.engine.stop_recognition())
+            except Exception as exc:
+                print(f"[WARN] cancel failed: {exc}", file=sys.stderr, flush=True)
+            finally:
+                if self.overlay:
+                    self.overlay.hide_popup()
+                self.state = State.IDLE
+                if self.tray:
+                    self.tray.set_state("idle")
+                self._audio_route.close()
+                self._audio_route = AudioRouting()
+                self._clear_transcript_buffers()
+                self.emit("recording.cancelled", channel=self._active_source)
+
     def _clear_transcript_buffers(self) -> None:
         self._full_text = ""
         self._final_segments.clear()
@@ -321,29 +345,40 @@ class Dictation:
             return
         offset = 44
         smooth = 0.0
-        while not self._level_stop.wait(0.05):
-            try:
-                size = path.stat().st_size
-                if size <= offset:
+        fh = None
+        try:
+            while not self._level_stop.wait(0.05):
+                try:
+                    if fh is None:
+                        fh = path.open("rb")
+                        fh.seek(offset)
+                    chunk = fh.read(4800)
+                except OSError:
                     continue
-                with path.open("rb") as audio:
-                    audio.seek(offset)
-                    chunk = audio.read(min(4800, size - offset))
-            except OSError:
-                continue
-            if len(chunk) < 2:
-                continue
-            offset += len(chunk) - len(chunk) % 2
-            samples = struct.unpack(f"<{len(chunk) // 2}h", chunk[: len(chunk) - len(chunk) % 2])
-            if not samples:
-                continue
-            rms = math.sqrt(sum(sample * sample for sample in samples) / len(samples)) / 32768.0
-            peak = max(abs(sample) for sample in samples) / 32768.0
-            level = min(1.0, max(rms * 85.0, peak * 8.0))
-            smooth = smooth * 0.55 + level * 0.45
-            loop = self._event_loop
-            if loop and loop.is_running():
-                loop.call_soon_threadsafe(lambda value=smooth: self._publish_level(value))
+                if len(chunk) < 2:
+                    continue
+                usable = len(chunk) - (len(chunk) % 2)
+                if usable != len(chunk):
+                    fh.seek(offset + usable)
+                offset += usable
+                # Subsample every 4th sample (~400 samples per 100ms chunk at
+                # 16 kHz) for a negligible CPU footprint during recording.
+                samples = struct.unpack(f"<{usable // 2}h", chunk[:usable])[::4]
+                if not samples:
+                    continue
+                rms = math.sqrt(sum(sample * sample for sample in samples) / len(samples)) / 32768.0
+                peak = max(abs(sample) for sample in samples) / 32768.0
+                level = min(1.0, max(rms * 85.0, peak * 8.0))
+                smooth = smooth * 0.55 + level * 0.45
+                loop = self._event_loop
+                if loop and loop.is_running():
+                    loop.call_soon_threadsafe(lambda value=smooth: self._publish_level(value))
+        finally:
+            if fh is not None:
+                try:
+                    fh.close()
+                except OSError:
+                    pass
 
     def _publish_level(self, level: float) -> None:
         self.emit("audio.level", level=level)

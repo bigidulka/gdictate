@@ -54,6 +54,7 @@ class OpenAICompatibleEngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([(event.text, event.is_final) for event in events], [("Привет, мир", True)])
         self.assertFalse(path.exists())
 
+    @unittest.skipIf(os.name == "nt", "PipeWire capture is Linux-only")
     async def test_pipewire_capture_builds_native_target_command(self) -> None:
         calls: list[tuple] = []
 
@@ -211,9 +212,11 @@ class OpenAICompatibleEngineTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_http_payload_requires_text(self) -> None:
         engine = OpenAICompatibleSpeechEngine("http://127.0.0.1:9/v1/audio/transcriptions", "ru-RU")
-        with tempfile.NamedTemporaryFile(suffix=".wav") as raw_audio:
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as raw_audio:
             raw_audio.write(b"RIFF" + b"x" * 256)
             raw_audio.flush()
+            path = Path(raw_audio.name)
+            raw_audio.close()
 
             class FakeResponse:
                 status = 200
@@ -243,9 +246,10 @@ class OpenAICompatibleEngineTests(unittest.IsolatedAsyncioTestCase):
             module.aiohttp.ClientSession = lambda **_kwargs: FakeSession()  # type: ignore[assignment]
             try:
                 with self.assertRaisesRegex(RuntimeError, "no text field"):
-                    await engine._transcribe(Path(raw_audio.name))
+                    await engine._transcribe(path)
             finally:
                 module.aiohttp.ClientSession = original  # type: ignore[assignment]
+                path.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

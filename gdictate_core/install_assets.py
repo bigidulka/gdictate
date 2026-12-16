@@ -110,6 +110,7 @@ def _linux_plan(home: Path) -> UserInstallPlan:
     icon_path = PROJECT_DIR / "src-tauri" / "icons" / "icon.png"
 
     desktop_content = _desktop_entry(gui_exec, icon_path)
+    writable = "".join(f"ReadWritePaths=-{_systemd_quote(path)}\n" for path in _extra_writable_paths(home))
     transcriber_env = home / ".config" / "gdictate" / "transcriber.env"
     daemon_environment = (
         "EnvironmentFile=-%h/.config/gdictate/transcriber.env\n" if transcriber_env.exists() else ""
@@ -141,6 +142,7 @@ def _linux_plan(home: Path) -> UserInstallPlan:
                 "ProtectSystem=strict\n"
                 "ProtectHome=read-only\n"
                 "ReadWritePaths=%h/.config/gdictate %h/.cache/gdictate\n"
+                f"{writable}"
                 "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK\n"
                 "LockPersonality=true\n"
                 "UMask=0077\n\n"
@@ -194,6 +196,40 @@ def _windows_plan(home: Path) -> UserInstallPlan:
         ["GUI startup shortcut is installer-owned; this source-tree asset starts the Python daemon only."],
         ["Place a gdictate app shortcut in Startup after installing the native package."],
     )
+
+
+def _extra_writable_paths(home: Path) -> list[Path]:
+    """Folders the sandboxed daemon must write besides config/cache:
+    the meetings folder and a custom Chrome profile (live captions)."""
+    from .meeting import default_meetings_dir
+    from .settings import load_settings
+
+    try:
+        settings = load_settings()
+    except (OSError, ValueError):
+        return []
+    allowed = (home / ".config" / "gdictate", home / ".cache" / "gdictate")
+    candidates = [
+        Path(settings.meeting.output_dir).expanduser() if settings.meeting.output_dir else default_meetings_dir(),
+    ]
+    if settings.chrome.profile_dir:
+        candidates.append(Path(settings.chrome.profile_dir).expanduser())
+    paths = []
+    for path in candidates:
+        path = path.resolve()
+        if any(path == root or root in path.parents for root in allowed) or path in paths:
+            continue
+        try:
+            path.mkdir(parents=True, exist_ok=True)  # systemd only binds existing paths
+        except OSError:
+            pass
+        paths.append(path)
+    return paths
+
+
+def _systemd_quote(path: Path) -> str:
+    text = str(path)
+    return f'"{text}"' if any(ch.isspace() for ch in text) else text
 
 
 def _python_command() -> str:

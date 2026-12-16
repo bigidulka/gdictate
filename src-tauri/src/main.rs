@@ -230,12 +230,78 @@ fn daemon_command(args: Vec<String>) -> Result<String, String> {
     run_python(&borrowed)
 }
 
+fn _read_control_token() -> Result<String, String> {
+    if let Ok(token) = std::env::var("GDICTATE_CONTROL_TOKEN") {
+        let trimmed = token.trim().to_string();
+        if !trimmed.is_empty() {
+            return Ok(trimmed);
+        }
+    }
+    let config_home = std::env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(dirs::config_dir)
+        .ok_or_else(|| "cannot resolve config directory".to_string())?;
+    let token_path = config_home.join("gdictate").join("control-token");
+    let raw = std::fs::read_to_string(&token_path).map_err(|err| err.to_string())?;
+    let trimmed = raw.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("empty control token".into());
+    }
+    Ok(trimmed)
+}
+
+fn ipc_http_request(method: &str, path: &str, body: Option<&str>, timeout_secs: u64) -> Result<String, String> {
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpStream};
+
+    let token = _read_control_token()?;
+    let addr: SocketAddr = "127.0.0.1:9877".parse().map_err(|e: std::net::AddrParseError| e.to_string())?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
+        .map_err(|err| format!("daemon unavailable: {err}"))?;
+    let io_timeout = Some(Duration::from_secs(timeout_secs));
+    let _ = stream.set_read_timeout(io_timeout);
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+
+    let payload = body.unwrap_or("");
+    let request = if method == "POST" {
+        format!(
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:9877\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        )
+    } else {
+        format!(
+            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:9877\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+        )
+    };
+    stream.write_all(request.as_bytes()).map_err(|err| err.to_string())?;
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).map_err(|err| err.to_string())?;
+    let text = String::from_utf8_lossy(&response);
+    let Some((head, resp_body)) = text.split_once("\r\n\r\n") else {
+        return Err("invalid HTTP response from daemon".into());
+    };
+    let status_code = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .unwrap_or(500);
+    let trimmed = resp_body.trim().to_string();
+    if status_code >= 400 {
+        return Err(if trimmed.is_empty() {
+            format!("HTTP {status_code}")
+        } else {
+            trimmed
+        });
+    }
+    Ok(trimmed)
+}
+
 #[tauri::command]
 fn daemon_spawn(app: AppHandle) -> Result<String, String> {
     set_daemon_supervisor(&app, true);
-    match run_python(&["--status"]) {
-        Ok(_) => return Ok("daemon already running".into()),
-        Err(_) => {}
+    if ipc_http_request("GET", "/status", None, 2).is_ok() {
+        return Ok("daemon already running".into());
     }
 
     spawn_daemon_process()?;
@@ -244,40 +310,44 @@ fn daemon_spawn(app: AppHandle) -> Result<String, String> {
 
 #[tauri::command]
 fn daemon_status() -> Result<String, String> {
-    run_python(&["--status"])
+    ipc_http_request("GET", "/status", None, 2)
 }
 
 #[tauri::command]
 fn daemon_control_token() -> Result<String, String> {
-    run_python(&["--print-control-token"])
+    _read_control_token().or_else(|_| run_python(&["--print-control-token"]))
 }
 
 #[tauri::command]
 fn daemon_start(app: AppHandle, source: String) -> Result<String, String> {
     set_daemon_supervisor(&app, true);
     ensure_daemon_ready()?;
-    run_python(&["--start", &source])
+    let body = serde_json::json!({ "source": source }).to_string();
+    ipc_http_request("POST", "/start", Some(&body), 5)
 }
 
 #[tauri::command]
 fn daemon_stop() -> Result<String, String> {
-    run_python(&["--stop"])
+    let settings = load_settings_file().unwrap_or_default();
+    let timeout = (settings.transcriber.timeout_seconds.max(15) as u64) + 15;
+    ipc_http_request("POST", "/stop", Some("{}"), timeout)
 }
 
 #[tauri::command]
 fn daemon_toggle(app: AppHandle, source: Option<String>) -> Result<String, String> {
     set_daemon_supervisor(&app, true);
     ensure_daemon_ready()?;
-    match source {
-        Some(source) => run_python(&["--toggle", &source]),
-        None => run_python(&["--toggle"]),
-    }
+    let body = match source {
+        Some(source) => serde_json::json!({ "source": source }).to_string(),
+        None => "{}".to_string(),
+    };
+    ipc_http_request("POST", "/toggle", Some(&body), 5)
 }
 
 #[tauri::command]
 fn daemon_shutdown(app: AppHandle) -> Result<String, String> {
     set_daemon_supervisor(&app, false);
-    run_python(&["--shutdown"])
+    ipc_http_request("POST", "/shutdown", Some("{}"), 3)
 }
 
 #[tauri::command]
@@ -427,6 +497,13 @@ fn setup_tray(app: &mut App) -> tauri::Result<()> {
     let start_speakers =
         MenuItem::with_id(app, "start_speakers", "Start speakers", true, None::<&str>)?;
     let stop = MenuItem::with_id(app, "stop", "Stop recording", true, None::<&str>)?;
+    let meeting = MenuItem::with_id(
+        app,
+        "meeting",
+        "Meeting: start / stop (F8+F9)",
+        true,
+        None::<&str>,
+    )?;
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
     let sep1 = PredefinedMenuItem::separator(app)?;
     let sep2 = PredefinedMenuItem::separator(app)?;
@@ -443,6 +520,7 @@ fn setup_tray(app: &mut App) -> tauri::Result<()> {
             &start_mic,
             &start_speakers,
             &stop,
+            &meeting,
             &sep3,
             &quit,
         ],
@@ -469,15 +547,14 @@ fn setup_tray(app: &mut App) -> tauri::Result<()> {
             "hide_overlay" => {
                 let _ = hide_overlay(app);
             }
-            "start_mic" => {
-                let _ = run_python(&["--start", "mic"]);
-            }
+            // Daemon calls can block for the whole transcription; never run them
+            // on the tray/UI thread.
+            "start_mic" => spawn_daemon_command(vec!["--start".into(), "mic".into()], true),
             "start_speakers" => {
-                let _ = run_python(&["--start", "speakers"]);
+                spawn_daemon_command(vec!["--start".into(), "speakers".into()], true)
             }
-            "stop" => {
-                let _ = run_python(&["--stop"]);
-            }
+            "stop" => spawn_daemon_command(vec!["--stop".into()], false),
+            "meeting" => spawn_daemon_command(vec!["--meeting".into(), "request".into()], true),
             "quit" => {
                 app.exit(0);
             }
@@ -655,13 +732,18 @@ fn spawn_daemon_supervisor(app: &AppHandle) {
     thread::spawn(move || {
         let mut first_check = true;
         while supervisor.enabled.load(Ordering::Relaxed) {
-            if run_python(&["--status"]).is_err() {
+            let backoff_secs = if ipc_http_request("GET", "/status", None, 2).is_err() {
                 let _ = spawn_daemon_process();
                 let wait_ms = if first_check { 2200 } else { 900 };
                 thread::sleep(Duration::from_millis(wait_ms));
-            }
+                5
+            } else {
+                // Daemon is healthy: check infrequently via direct loopback TCP
+                // (sub-millisecond, zero child processes spawned).
+                15
+            };
             first_check = false;
-            thread::sleep(Duration::from_secs(5));
+            thread::sleep(Duration::from_secs(backoff_secs));
         }
     });
 }
@@ -690,14 +772,14 @@ fn spawn_daemon_process() -> Result<(), String> {
 }
 
 fn ensure_daemon_ready() -> Result<(), String> {
-    if run_python(&["--status"]).is_ok() {
+    if ipc_http_request("GET", "/status", None, 2).is_ok() {
         return Ok(());
     }
 
     spawn_daemon_process()?;
     let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline {
-        if run_python(&["--status"]).is_ok() {
+        if ipc_http_request("GET", "/status", None, 2).is_ok() {
             return Ok(());
         }
         thread::sleep(Duration::from_millis(100));
@@ -785,6 +867,16 @@ fn python_exe() -> std::path::PathBuf {
     }
 
     if cfg!(target_os = "windows") {
+        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+            let canonical = std::path::PathBuf::from(local_app_data)
+                .join("Programs")
+                .join("Python")
+                .join("Python312")
+                .join("python.exe");
+            if canonical.exists() {
+                return canonical;
+            }
+        }
         std::path::PathBuf::from("python")
     } else {
         std::path::PathBuf::from("python3")

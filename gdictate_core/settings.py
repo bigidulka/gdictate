@@ -63,6 +63,18 @@ class OverlaySettings:
 
 
 @dataclass
+class MeetingSettings:
+    enabled: bool = True
+    output_dir: str = ""
+    confirm_start: bool = True
+    live: bool = True
+    post_transcribe: bool = True
+    keep_wav: bool = False
+    bubble: bool = True
+    concurrency: int = 2
+
+
+@dataclass
 class AppSettings:
     language: str = "ru-RU"
     engine: EngineSettings = field(default_factory=EngineSettings)
@@ -72,6 +84,7 @@ class AppSettings:
     chrome: ChromeSettings = field(default_factory=ChromeSettings)
     transcriber: TranscriberSettings = field(default_factory=TranscriberSettings)
     overlay: OverlaySettings = field(default_factory=OverlaySettings)
+    meeting: MeetingSettings = field(default_factory=MeetingSettings)
 
 
 @dataclass
@@ -130,7 +143,7 @@ def settings_schema() -> list[SettingsGroup]:
             "General",
             [
                 _field(defaults, "language", "Language", "string", description="BCP-47 speech locale, e.g. ru-RU/en-US"),
-                _field(defaults, "engine.name", "Speech engine", "select", ["chrome", "chatgpt", "openai"]),
+                _field(defaults, "engine.name", "Speech engine", "select", ["chrome", "claude", "chatgpt", "openai"]),
                 _field(defaults, "audio.source", "Default channel", "select", ["mic", "speakers", "both"]),
             ],
         ),
@@ -192,6 +205,20 @@ def settings_schema() -> list[SettingsGroup]:
                 _field(defaults, "overlay.click_through", "Click-through", "bool"),
                 _field(defaults, "overlay.show_interim", "Show interim text", "bool"),
                 _field(defaults, "overlay.position", "Popup position", "select", ["lower-center", "top-center", "bottom-right"]),
+            ],
+        ),
+        SettingsGroup(
+            "meeting",
+            "Meeting",
+            [
+                _field(defaults, "meeting.enabled", "Meeting recorder (hold both binds)", "bool"),
+                _field(defaults, "meeting.confirm_start", "Confirm before recording", "bool"),
+                _field(defaults, "meeting.live", "Live transcript (Chrome Web Speech, both channels)", "bool"),
+                _field(defaults, "meeting.post_transcribe", "Full transcript after the call", "bool", description="Uses the Transcriber endpoint"),
+                _field(defaults, "meeting.bubble", "Floating status bubble", "bool"),
+                _field(defaults, "meeting.keep_wav", "Keep WAV next to compressed Opus", "bool"),
+                _field(defaults, "meeting.concurrency", "Parallel transcription requests", "number"),
+                _field(defaults, "meeting.output_dir", "Meetings folder", "path", description="Empty means Documents/gdictate-meetings"),
             ],
         ),
     ]

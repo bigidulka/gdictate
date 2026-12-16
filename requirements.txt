@@ -1,2 +1,5 @@
 aiohttp
+curl_cffi
 evdev; sys_platform == "linux"
+sounddevice; sys_platform == "win32"
+websockets

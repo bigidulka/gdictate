@@ -4,6 +4,7 @@ import asyncio
 import json
 import ssl
 import subprocess
+import sys
 from pathlib import Path
 from typing import Optional
 
@@ -85,6 +86,9 @@ class SpeechProxy:
         self._ready = asyncio.Event()
         self._started = asyncio.Event()
         self._launch_lock = asyncio.Lock()
+        # Meeting mode: two recognitions (me/them) bound to separate audio tracks.
+        self.on_meeting = None
+        self._meeting_ack: Optional[asyncio.Future] = None
 
     async def start(self, on_transcript=None) -> None:
         self._on_transcript = on_transcript
@@ -124,6 +128,17 @@ class SpeechProxy:
             print(f"  [WS] {safe}", flush=True)
 
         if msg_type == "ready":
+            return
+        if msg_type == "meeting_result":
+            if self.on_meeting:
+                self.on_meeting(str(data.get("ch", "")), str(data.get("text", "")), bool(data.get("final")))
+            return
+        if msg_type == "meeting_started":
+            if self._meeting_ack and not self._meeting_ack.done():
+                self._meeting_ack.set_result(data)
+            return
+        if msg_type == "meeting_error":
+            print(f"[MEETING] live {data.get('ch', '')}: {data.get('error', '')}", file=sys.stderr, flush=True)
             return
         if msg_type == "started":
             self._started.set()
@@ -270,6 +285,32 @@ class SpeechProxy:
     async def stop_recognition(self) -> None:
         if self._ws and not self._ws.closed:
             await self._ws.send_json({"type": "stop"})
+
+    async def meeting_start(self, language: str, mic_label: str, speaker_label: str, timeout: float = 10.0) -> None:
+        await self._ensure_connected()
+        if not self._ws or self._ws.closed:
+            raise RuntimeError("speech page is not connected")
+        self._meeting_ack = asyncio.get_running_loop().create_future()
+        await self._ws.send_json({"type": "meeting_start", "lang": language, "mic": mic_label, "speaker": speaker_label})
+        try:
+            result = await asyncio.wait_for(self._meeting_ack, timeout=timeout)
+        finally:
+            self._meeting_ack = None
+        if not result.get("ok"):
+            raise RuntimeError(result.get("error") or "live captions failed to start")
+
+    async def _meeting_send(self, payload: dict) -> None:
+        if self._ws and not self._ws.closed:
+            await self._ws.send_json(payload)
+
+    async def meeting_pause(self, paused: bool) -> None:
+        await self._meeting_send({"type": "meeting_pause", "paused": paused})
+
+    async def meeting_reopen(self, channel: str) -> None:
+        await self._meeting_send({"type": "meeting_reopen", "ch": channel})
+
+    async def meeting_stop(self) -> None:
+        await self._meeting_send({"type": "meeting_stop"})
 
     async def close(self) -> None:
         if self._ws and not self._ws.closed:

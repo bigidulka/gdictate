@@ -30,22 +30,13 @@ if ($InstallSystem) {
   Write-Host "  .\\scripts\\bootstrap-windows.ps1 -InstallSystem"
 }
 
-$python = Get-Command python -ErrorAction SilentlyContinue
-if (-not $python) {
-  $python = Get-Command py -ErrorAction SilentlyContinue
-}
-if (-not $python) {
-  throw "Python not found"
-}
-
-Write-Step "Creating .venv"
-& $python.Source -m venv .venv
-
-$venvPython = Join-Path (Get-Location) ".venv\\Scripts\\python.exe"
-& $venvPython -m pip install --upgrade pip
-& $venvPython -m pip install -r requirements.txt
+$python = & (Join-Path $PSScriptRoot "resolve-python.ps1")
+Write-Step "Installing project dependencies into $python"
+& $python -m pip install -r requirements.txt
+if ($LASTEXITCODE -ne 0) { throw "Python dependency installation failed" }
 if ($WithBatch) {
-  & $venvPython -m pip install -r requirements-batch.txt
+  & $python -m pip install -r requirements-batch.txt
+  if ($LASTEXITCODE -ne 0) { throw "Batch dependency installation failed" }
 }
 
 if (-not $NoGui) {
@@ -57,7 +48,7 @@ if (-not $NoGui) {
   }
 }
 
-& $venvPython gdictate.py --capabilities
+& $python gdictate.py --capabilities
 
 Write-Host ""
 Write-Host "Speaker capture on Windows requires a recording endpoint: Stereo Mix, VB-CABLE, Virtual Audio Cable, or Voicemeeter."

@@ -11,27 +11,15 @@ import sys
 from dataclasses import asdict
 from pathlib import Path
 
-import aiohttp
-
-from .app import Dictation
-from .chrome import is_browser_configured
 from .constants import VERSION
-from .desktop import ensure_kwin_rule
-from .file_jobs import FileTranscriptionOptions, pipeline_report, transcribe_file
-from .hotkeys import run_dual_hold_evdev, run_dual_hold_evdev_actions, run_evdev, run_stdin_toggle
-from .install_assets import install_user_assets, user_install_plan
-from .ipc import ControlServer, control_token, get_control, get_status, post_control
-from .platforms import apply_system_action, capability_report, check_dependencies, diagnostics_report, live_report
-from .preflight import preflight_report
 from .settings import AppSettings, default_settings, load_settings, reset_settings, save_settings, settings_schema, settings_snapshot
-from .shortcuts import shortcut_report
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Google Speech Dictation")
     parser.add_argument("--version", action="version", version=f"gdictate {VERSION}")
     parser.add_argument("--lang", default=None)
-    parser.add_argument("--engine", default=None, choices=["chrome", "chatgpt", "openai"])
+    parser.add_argument("--engine", default=None, choices=["chrome", "claude", "chatgpt", "openai"])
     parser.add_argument("--key", default=None)
     parser.add_argument("--bind-mode", default=None, choices=["dual-hold", "toggle", "enter"])
     parser.add_argument("--mic-hold", default=None, help="Hold hotkey for microphone channel, e.g. F8")
@@ -100,6 +88,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--stop", action="store_true", help="Stop daemon recording")
     parser.add_argument("--toggle", choices=["mic", "speakers", "both"], nargs="?", const="mic", help="Toggle daemon recording")
     parser.add_argument("--shutdown", action="store_true", help="Shutdown IPC daemon")
+    parser.add_argument(
+        "--meeting",
+        choices=["start", "stop", "pause", "resume", "toggle", "request", "copy", "status"],
+        help="Meeting recorder: two-channel recording with live and full transcript",
+    )
+    parser.add_argument("--meeting-reprocess", metavar="FOLDER", help="Rebuild transcript.md for a recorded meeting folder")
     parser.add_argument("--print-control-token", action="store_true", help=argparse.SUPPRESS)
     return parser
 
@@ -149,7 +143,9 @@ def effective_settings(args: argparse.Namespace) -> AppSettings:
     return settings
 
 
-def make_dictation(settings: AppSettings, args: argparse.Namespace) -> Dictation:
+def make_dictation(settings: AppSettings, args: argparse.Namespace):
+    from .app import Dictation
+
     return Dictation(
         language=settings.language,
         engine=settings.engine.name,
@@ -223,6 +219,10 @@ def make_overlay(settings: AppSettings):
 
 
 async def main(args, overlay=None, tray=None) -> None:
+    from .chrome import is_browser_configured
+    from .desktop import ensure_kwin_rule
+    from .hotkeys import run_dual_hold_evdev, run_evdev, run_stdin_toggle
+
     settings = effective_settings(args)
     ensure_kwin_rule()
     dictation = None
@@ -306,6 +306,11 @@ async def main(args, overlay=None, tray=None) -> None:
 
 
 async def daemon_main(args, overlay=None, tray=None) -> None:
+    from .chrome import is_browser_configured
+    from .desktop import ensure_kwin_rule
+    from .hotkeys import run_dual_hold_evdev_actions
+    from .ipc import ControlServer
+
     settings = effective_settings(args)
     ensure_kwin_rule()
     migrate_legacy_hotkey_service()
@@ -340,6 +345,8 @@ async def daemon_main(args, overlay=None, tray=None) -> None:
         print("[DAEMON] starting", flush=True)
         await dictation.init(setup_mode=settings.chrome.setup_required)
         await server.start()
+        meeting = make_meeting_controller(settings, dictation, server, args) if os.name == "posix" else None
+        server.meeting = meeting
 
         if os.name == "posix" and settings.bind.mode == "dual-hold" and settings.bind.linux_backend in ("de-shortcut+evdev", "evdev"):
             async def on_hotkey_start(source: str) -> None:
@@ -347,6 +354,13 @@ async def daemon_main(args, overlay=None, tray=None) -> None:
 
             async def on_hotkey_stop() -> None:
                 await dictation.stop_recording()
+
+            async def on_hotkey_cancel() -> None:
+                await dictation.cancel_recording()
+
+            async def on_hotkey_chord() -> None:
+                if meeting:
+                    await meeting.request()
 
             async def hotkeys_loop() -> None:
                 while True:
@@ -356,6 +370,8 @@ async def daemon_main(args, overlay=None, tray=None) -> None:
                             on_hotkey_stop,
                             settings.bind.mic_hold,
                             settings.bind.speakers_hold,
+                            on_chord=on_hotkey_chord if meeting else None,
+                            on_cancel=on_hotkey_cancel,
                         )
                         if not ok:
                             return
@@ -387,33 +403,75 @@ async def daemon_main(args, overlay=None, tray=None) -> None:
         if hotkeys_task:
             hotkeys_task.cancel()
             await asyncio.gather(hotkeys_task, return_exceptions=True)
+        if server and server.meeting:
+            await server.meeting.close()
         if server:
             await server.close()
         if dictation:
             await dictation.close()
 
 
-async def control_command(args) -> None:
+def make_meeting_controller(settings, dictation, server, args):
+    if not settings.meeting.enabled:
+        return None
+    from .bubble import MeetingBubble
+    from .chrome import SpeechProxy
+    from .meeting import MeetingController
+
+    async def live_proxy_factory():
+        if isinstance(dictation.engine, SpeechProxy):
+            return dictation.engine, False
+        # Chrome lives only for the duration of the meeting.
+        proxy = SpeechProxy(
+            settings.language,
+            debug=args.debug,
+            hidden=settings.chrome.hidden,
+            profile_dir=settings.chrome.profile_dir,
+            channel=settings.chrome.channel,
+        )
+        try:
+            await proxy.start()
+            await proxy.wait_ready(timeout=20.0)
+        except BaseException:
+            await proxy.close()
+            raise
+        return proxy, True
+
+    def emit(event_type: str, **payload) -> None:
+        server._emit_raw({"ipc_version": 2, "type": event_type, **payload})
+
+    bubble = MeetingBubble() if settings.meeting.bubble and not args.no_ui else None
+    return MeetingController(settings, settings.language, emit, live_proxy_factory, bubble)
+
+
+def control_command(args) -> None:
+    from .ipc import _http_control_request
+
     try:
         if args.status:
-            result = await get_status()
+            result = _http_control_request("GET", "/status", timeout_seconds=2.0)
         elif args.start:
-            result = await post_control("/start", {"source": args.start})
+            result = _http_control_request("POST", "/start", {"source": args.start})
         elif args.stop:
             settings = effective_settings(args)
-            result = await post_control("/stop", timeout_seconds=settings.transcriber.timeout_seconds + 15)
+            result = _http_control_request("POST", "/stop", timeout_seconds=settings.transcriber.timeout_seconds + 15)
         elif args.toggle:
-            result = await post_control("/toggle", {"source": args.toggle})
+            result = _http_control_request("POST", "/toggle", {"source": args.toggle})
         elif args.shutdown:
-            result = await post_control("/shutdown")
+            result = _http_control_request("POST", "/shutdown")
+        elif args.meeting == "status":
+            result = _http_control_request("GET", "/meeting", timeout_seconds=2.0)
+        elif args.meeting:
+            result = _http_control_request("POST", f"/meeting/{args.meeting}")
         elif args.file_jobs:
-            result = await get_control("/file-jobs")
+            result = _http_control_request("GET", "/file-jobs", timeout_seconds=2.0)
         elif args.file_job:
-            result = await get_control(f"/file-jobs/{args.file_job}")
+            result = _http_control_request("GET", f"/file-jobs/{args.file_job}", timeout_seconds=2.0)
         elif args.file_cancel:
-            result = await post_control(f"/file-jobs/{args.file_cancel}/cancel")
+            result = _http_control_request("POST", f"/file-jobs/{args.file_cancel}/cancel")
         elif args.file_start:
-            result = await post_control(
+            result = _http_control_request(
+                "POST",
                 "/file-jobs",
                 {
                     "path": args.file_start,
@@ -429,7 +487,7 @@ async def control_command(args) -> None:
             )
         else:
             return
-    except (aiohttp.ClientError, RuntimeError, TimeoutError, ConnectionError) as exc:
+    except (RuntimeError, TimeoutError, ConnectionError, OSError) as exc:
         print(f"[ERR] daemon unavailable: {exc}", file=sys.stderr, flush=True)
         sys.exit(2)
     print(json.dumps(result, ensure_ascii=False, indent=2), flush=True)
@@ -446,30 +504,55 @@ async def daemon_hotkeys_main(_args) -> None:
 def run() -> None:
     parser = build_parser()
     args = parser.parse_args()
-    settings = effective_settings(args)
 
+    # Fast-path commands that don't need settings or heavy daemon imports.
     if args.print_control_token:
+        from .ipc import control_token
+
         print(control_token(), end="", flush=True)
         return
+    if args.status or args.start or args.toggle or args.shutdown or args.meeting or args.file_jobs or args.file_job or args.file_cancel:
+        control_command(args)
+        return
+
+    settings = effective_settings(args)
+
+    if args.stop or args.file_start:
+        control_command(args)
+        return
     if args.capabilities:
+        from .platforms import capability_report
+
         print(json.dumps(asdict(capability_report()), ensure_ascii=False, indent=2))
         return
     if args.diagnostics:
+        from .platforms import diagnostics_report
+
         print(json.dumps(asdict(diagnostics_report()), ensure_ascii=False, indent=2))
         return
     if args.preflight:
+        from .preflight import preflight_report
+
         print(json.dumps(asdict(preflight_report()), ensure_ascii=False, indent=2))
         return
     if args.live_report:
+        from .platforms import live_report
+
         print(json.dumps(asdict(live_report()), ensure_ascii=False, indent=2))
         return
     if args.apply_system_action:
+        from .platforms import apply_system_action
+
         print(json.dumps(asdict(apply_system_action(args.apply_system_action)), ensure_ascii=False, indent=2))
         return
     if args.user_install_plan:
+        from .install_assets import user_install_plan
+
         print(json.dumps(asdict(user_install_plan()), ensure_ascii=False, indent=2))
         return
     if args.install_user_assets:
+        from .install_assets import install_user_assets
+
         result = install_user_assets()
         print(json.dumps(asdict(result), ensure_ascii=False, indent=2))
         sys.exit(0 if result.ok else 2)
@@ -493,12 +576,18 @@ def run() -> None:
         print("[OK] settings saved")
         return
     if args.shortcut_report:
+        from .shortcuts import shortcut_report
+
         print(json.dumps(asdict(shortcut_report(settings)), ensure_ascii=False, indent=2))
         return
     if args.file_report is not None:
+        from .file_jobs import pipeline_report
+
         print(json.dumps(asdict(pipeline_report(args.file_report or None)), ensure_ascii=False, indent=2))
         return
     if args.transcribe_file:
+        from .file_jobs import FileTranscriptionOptions, transcribe_file
+
         result = transcribe_file(
             FileTranscriptionOptions(
                 path=args.transcribe_file,
@@ -517,9 +606,13 @@ def run() -> None:
     if args.daemon_hotkeys:
         asyncio.run(daemon_hotkeys_main(args))
         return
-    if args.status or args.start or args.stop or args.toggle or args.shutdown or args.file_jobs or args.file_job or args.file_cancel or args.file_start:
-        asyncio.run(control_command(args))
+    if args.meeting_reprocess:
+        from .meeting import reprocess
+
+        print(asyncio.run(reprocess(Path(args.meeting_reprocess).expanduser(), settings, settings.language)))
         return
+
+    from .platforms import check_dependencies
 
     check_dependencies(settings.paste.mode, settings.engine.name)
 

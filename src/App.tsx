@@ -56,6 +56,16 @@ type AppSettings = {
     timeout_seconds: number;
     api_key_env: string;
   };
+  meeting: {
+    enabled: boolean;
+    output_dir: string;
+    confirm_start: boolean;
+    live: boolean;
+    post_transcribe: boolean;
+    keep_wav: boolean;
+    bubble: boolean;
+    concurrency: number;
+  };
   overlay: {
     enabled: boolean;
     click_through: boolean;
@@ -304,6 +314,16 @@ const defaults: AppSettings = {
     timeout_seconds: 120,
     api_key_env: "GDICTATE_TRANSCRIBER_API_KEY"
   },
+  meeting: {
+    enabled: true,
+    output_dir: "",
+    confirm_start: true,
+    live: true,
+    post_transcribe: true,
+    keep_wav: false,
+    bubble: true,
+    concurrency: 2
+  },
   overlay: {
     enabled: true,
     click_through: true,
@@ -498,6 +518,7 @@ function withSettingsDefaults(value: Partial<AppSettings>): AppSettings {
     paste: { ...defaults.paste, ...(value.paste || {}) },
     chrome: { ...defaults.chrome, ...(value.chrome || {}) },
     transcriber: { ...defaults.transcriber, ...(value.transcriber || {}) },
+    meeting: { ...defaults.meeting, ...(value.meeting || {}) },
     overlay: {
       ...defaults.overlay,
       ...(value.overlay || {}),
@@ -560,10 +581,17 @@ export function App() {
       setIsOverlayWindow(new URLSearchParams(window.location.search).get("view") === "overlay");
     }
     void load();
-    const timer = window.setInterval(() => void refreshDaemon(false), 2000);
     let closed = false;
+    let wsLive = false;
     let socket: WebSocket | null = null;
     let retry: number | null = null;
+    // Poll daemon status only when the event WebSocket is disconnected and the
+    // window is actually visible — zero background polling when live or hidden.
+    const timer = window.setInterval(() => {
+      if (!wsLive && document.visibilityState === "visible") {
+        void refreshDaemon(false);
+      }
+    }, 5000);
 
     const connect = async () => {
       if (closed) {
@@ -576,11 +604,16 @@ export function App() {
         }
         socket = new WebSocket("ws://127.0.0.1:9877/events", ["gdictate", token]);
       } catch {
+        wsLive = false;
         setEventState("offline");
-        retry = window.setTimeout(() => void connect(), 2000);
+        retry = window.setTimeout(() => void connect(), 3000);
         return;
       }
-      socket.onopen = () => setEventState("live");
+      socket.onopen = () => {
+        wsLive = true;
+        setEventState("live");
+        void refreshDaemon(false);
+      };
       socket.onmessage = (message) => {
         try {
           applyDaemonEvent(JSON.parse(message.data) as DaemonEvent);
@@ -589,12 +622,14 @@ export function App() {
         }
       };
       socket.onclose = () => {
+        wsLive = false;
         setEventState("offline");
         if (!closed) {
-          retry = window.setTimeout(() => void connect(), 2000);
+          retry = window.setTimeout(() => void connect(), 3000);
         }
       };
       socket.onerror = () => {
+        wsLive = false;
         setEventState("offline");
       };
     };
@@ -1242,7 +1277,7 @@ export function App() {
               <div className="foldBody">
                 <div className="settingsGrid">
                   <Field label="Движок">
-                    <Select value={settings.engine.name} options={["chrome", "chatgpt", "openai"]} onChange={(name) => patch({ engine: { ...settings.engine, name } })} />
+                    <Select value={settings.engine.name} options={["chrome", "claude", "chatgpt", "openai"]} onChange={(name) => patch({ engine: { ...settings.engine, name } })} />
                   </Field>
                   <Field label="Chrome">
                     <Select value={settings.chrome.channel} options={["auto", "stable", "beta", "dev", "chromium", "edge"]} onChange={(channel) => patch({ chrome: { ...settings.chrome, channel } })} />
@@ -1265,7 +1300,7 @@ export function App() {
                     <Select value={settings.overlay.position} options={["lower-center", "top-center", "bottom-right"]} onChange={(position) => patchOverlay({ ...settings.overlay, position })} />
                   </Field>
                 </div>
-                {settings.engine.name !== "chrome" && (
+                {(settings.engine.name !== "chrome" || settings.meeting.post_transcribe) && (
                   <>
                     <Field label="STT endpoint">
                       <input value={settings.transcriber.endpoint} onChange={(event) => patch({ transcriber: { ...settings.transcriber, endpoint: event.target.value } })} placeholder="http://127.0.0.1:37182/v1/audio/transcriptions" />
@@ -1283,6 +1318,28 @@ export function App() {
                 <div className="commandRow compact">
                   <button onClick={openLiveOverlay}><Eye size={16} />Показать popup</button>
                   <button onClick={closeLiveOverlay}><EyeOff size={16} />Скрыть popup</button>
+                </div>
+              </div>
+            </details>
+
+            <details className="fold">
+              <summary><MonitorSpeaker size={16} />Запись встречи</summary>
+              <div className="foldBody">
+                <p style={{ margin: "0 0 10px", opacity: 0.75, fontSize: 13 }}>Зажми {settings.bind.mic_hold}+{settings.bind.speakers_hold} одновременно: два канала (я / собеседник), лайв-субтитры и полная расшифровка после звонка.</p>
+                <div className="settingsGrid">
+                  <Toggle label="Включено" checked={settings.meeting.enabled} onChange={(enabled) => patch({ meeting: { ...settings.meeting, enabled } })} />
+                  <Toggle label="Подтверждение" checked={settings.meeting.confirm_start} onChange={(confirm_start) => patch({ meeting: { ...settings.meeting, confirm_start } })} />
+                  <Toggle label="Лайв" checked={settings.meeting.live} onChange={(live) => patch({ meeting: { ...settings.meeting, live } })} />
+                  <Toggle label="Полная расшифровка" checked={settings.meeting.post_transcribe} onChange={(post_transcribe) => patch({ meeting: { ...settings.meeting, post_transcribe } })} />
+                  <Toggle label="Кружок" checked={settings.meeting.bubble} onChange={(bubble) => patch({ meeting: { ...settings.meeting, bubble } })} />
+                  <Toggle label="Хранить WAV" checked={settings.meeting.keep_wav} onChange={(keep_wav) => patch({ meeting: { ...settings.meeting, keep_wav } })} />
+                </div>
+                <div className="settingsGrid">
+                  <Field label="Папка"><input value={settings.meeting.output_dir} onChange={(event) => patch({ meeting: { ...settings.meeting, output_dir: event.target.value } })} placeholder="Документы/gdictate-meetings" /></Field>
+                  <Field label="Параллельно"><input type="number" min="1" max="6" value={settings.meeting.concurrency} onChange={(event) => patch({ meeting: { ...settings.meeting, concurrency: Math.min(6, Math.max(1, Number(event.target.value) || 2)) } })} /></Field>
+                </div>
+                <div className="commandRow compact">
+                  <button onClick={() => void call<string>("daemon_command", { args: ["--meeting", "request"] }, "")}><Play size={16} />Начать / остановить</button>
                 </div>
               </div>
             </details>

@@ -9,7 +9,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 import aiohttp
 
-from .audio_capture import PipeWireCapture
+from .audio_capture import PipeWireCapture, WindowsSoundDeviceCapture
 from .models import TranscriptResult
 
 
@@ -55,7 +55,8 @@ class OpenAICompatibleSpeechEngine:
         self.health_check = health_check
         self._on_transcript = None
         self._started = asyncio.Event()
-        self._capture: Optional[PipeWireCapture] = None
+        self._capture = None
+        self._session: Optional[aiohttp.ClientSession] = None
         self._audio_path: Optional[Path] = None
         self.capture_source: Optional[str] = None
         self.on_audio_path: Optional[Callable[[Optional[Path]], None]] = None
@@ -63,8 +64,10 @@ class OpenAICompatibleSpeechEngine:
     async def start(self, on_transcript=None) -> None:
         if not self.endpoint:
             raise RuntimeError("OpenAI-compatible transcription endpoint is not configured")
-        if not PipeWireCapture.available():
-            raise RuntimeError("pw-record is required for native PipeWire dictation capture")
+        capture_type = WindowsSoundDeviceCapture if os.name == "nt" else PipeWireCapture
+        if not capture_type.available():
+            dependency = "sounddevice" if os.name == "nt" else "pw-record"
+            raise RuntimeError(f"{dependency} is required for native dictation capture")
         self._on_transcript = on_transcript
 
     async def wait_ready(self, timeout: float = 15.0) -> None:
@@ -83,16 +86,17 @@ class OpenAICompatibleSpeechEngine:
         await asyncio.wait_for(self._started.wait(), timeout=timeout)
 
     async def start_recognition(self) -> None:
-        if self._capture and self._capture.process and self._capture.process.returncode is None:
+        if self._capture:
             return
         self._started.clear()
         handle = tempfile.NamedTemporaryFile(prefix="gdictate-", suffix=".wav", delete=False)
         handle.close()
         self._audio_path = Path(handle.name)
-        self._capture = PipeWireCapture(
+        capture_type = WindowsSoundDeviceCapture if os.name == "nt" else PipeWireCapture
+        self._capture = capture_type(
             self._audio_path,
             self.capture_source,
-            rate=48000,
+            rate=16000,
             channels=1,
             debug=self.debug,
         )
@@ -105,7 +109,8 @@ class OpenAICompatibleSpeechEngine:
         if self.on_audio_path:
             self.on_audio_path(self._audio_path)
         self._started.set()
-        print(f"[PIPEWIRE] Recording {self.capture_source or '@DEFAULT_AUDIO_SOURCE@'}", flush=True)
+        label = self.capture_source or ("default Windows input" if os.name == "nt" else "@DEFAULT_AUDIO_SOURCE@")
+        print(f"[AUDIO] Recording {label}", flush=True)
 
     async def stop_recognition(self) -> None:
         capture, self._capture = self._capture, None
@@ -122,6 +127,11 @@ class OpenAICompatibleSpeechEngine:
         text = text.strip()
         if text and self._on_transcript:
             self._on_transcript(TranscriptResult(text=text, is_final=True))
+
+    def _get_session(self) -> aiohttp.ClientSession:
+        if self._session is None or self._session.closed:
+            self._session = aiohttp.ClientSession()
+        return self._session
 
     async def _transcribe(self, audio_path: Path) -> str:
         form = aiohttp.FormData()
@@ -143,9 +153,9 @@ class OpenAICompatibleSpeechEngine:
         try:
             form.add_field("file", audio, filename="speech.wav", content_type="audio/wav")
             try:
-                async with aiohttp.ClientSession(timeout=timeout) as session:
-                    async with session.post(self.endpoint, data=form, headers=headers) as response:
-                        body = await response.read()
+                session = self._get_session()
+                async with session.post(self.endpoint, data=form, headers=headers, timeout=timeout) as response:
+                    body = await response.read()
             except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
                 raise RuntimeError(f"transcription request failed: {exc}") from exc
         finally:
@@ -162,6 +172,13 @@ class OpenAICompatibleSpeechEngine:
             raise RuntimeError("transcription endpoint response has no text field")
         return text.strip()
 
+    async def cancel_recognition(self) -> None:
+        """Stop capture and drop the audio without a transcription request."""
+        capture, self._capture = self._capture, None
+        if capture:
+            await capture.stop()
+        await self._cleanup_audio()
+
     async def _cleanup_audio(self) -> None:
         if self.on_audio_path:
             self.on_audio_path(None)
@@ -176,6 +193,9 @@ class OpenAICompatibleSpeechEngine:
         capture, self._capture = self._capture, None
         if capture:
             await capture.close()
+        session, self._session = self._session, None
+        if session and not session.closed:
+            await session.close()
         await self._cleanup_audio()
 
 
