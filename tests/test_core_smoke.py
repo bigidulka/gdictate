@@ -10,6 +10,7 @@ import unittest
 from contextlib import redirect_stderr
 from io import StringIO
 from pathlib import Path
+from unittest.mock import patch
 
 from gdictate_core.audio import audio_router_label, configure_audio_source
 from gdictate_core import app as app_module
@@ -485,7 +486,9 @@ class PasteBackendTests(unittest.IsolatedAsyncioTestCase):
         paste_module._wait_linux_modifiers_released = fake_release
         asyncio.sleep = fake_sleep  # type: ignore[assignment]
         try:
-            self.assertTrue(await paste_module._paste_linux("привет", "ydotool", "shift-insert"))
+            with patch.object(paste_module.shutil, "which", return_value="/usr/bin/ydotool") as which:
+                self.assertTrue(await paste_module._paste_linux("привет", "ydotool", "shift-insert"))
+            which.assert_called_once_with("ydotool")
             self.assertEqual(calls, [("copy", False), ("copy", True), ("paste", True)])
         finally:
             paste_module._copy_linux = original_copy
@@ -516,7 +519,9 @@ class PasteBackendTests(unittest.IsolatedAsyncioTestCase):
         paste_module._ydotool_paste = fake_paste
         paste_module._wait_linux_modifiers_released = fake_release
         try:
-            self.assertTrue(await paste_module._paste_linux("привет", "ydotool", "ctrl-shift-v"))
+            with patch.object(paste_module.shutil, "which", return_value="/usr/bin/ydotool") as which:
+                self.assertTrue(await paste_module._paste_linux("привет", "ydotool", "ctrl-shift-v"))
+            which.assert_called_once_with("ydotool")
             self.assertEqual(calls, ["ctrl-shift-v"])
         finally:
             paste_module._copy_linux = original_copy
